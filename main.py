@@ -32,7 +32,7 @@ import archive
 ## 
 DRY_RUN = os.environ.get('WOZA_DRY_RUN', '0') == '1'   # 1 = skip legacy SQL/PHP push
 # Where the web app's data file is written (the web server serves this file).
-JSON_OUT = os.environ.get('WOZA_JSON_OUT', '../web/public_html/data/wq.json')
+JSON_OUT = os.environ.get('WOZA_JSON_OUT', '../web/public_html/data/regions/%s.json' % postTreatment.REGION['id'])
 ##
 logging.basicConfig(
     level=logging.INFO,
@@ -66,12 +66,12 @@ omDf = openmeteo.getWeather(now, lat=-29.87, lon=31.04,
 # exists; Open-Meteo for gaps and the forecast. See fews.py.
 _utcNow = pd.Timestamp.now(tz='UTC')
 try:
-    weatherMerged, windScale = fews.getWeather(omDf, _utcNow - pd.Timedelta(days=60), _utcNow)
+    weatherMerged, windRatio = fews.getWeather(omDf, _utcNow - pd.Timedelta(days=60), _utcNow)
 except Exception:  # never let the FEWS merge stop the run: Open-Meteo alone, as before
     logger.exception('FEWS merge failed; using Open-Meteo for every hour')
-    weatherMerged, windScale = omDf.assign(
+    weatherMerged, windRatio = omDf.assign(
         wind_source='forecast', rain_source='forecast', om_wind_speed=omDf.wind_speed,
-        om_direction=omDf.direction, om_rain=omDf.rain), 1.0
+        om_direction=omDf.direction, om_rain=omDf.rain), float('nan')
 
 #save as a csv
 #set timezone
@@ -163,12 +163,13 @@ cDfNewMelt.to_csv('start_files/C.csv',float_format='%.3f')
 ##### (never let either block the legacy SQL push below)
 runTime = pd.Timestamp.now(tz='Africa/Johannesburg')
 try:
-    postTreatment.export_json(JSON_OUT, dates, postTreatment.beach_ecoli(C), weatherMerged['source'], generated=runTime)
+    postTreatment.export_json(JSON_OUT, dates, postTreatment.beach_ecoli(C), weatherMerged['source'],
+                              generated=runTime, beaches=postTreatment.read_beaches())
     logger.info('Wrote web app data to %s', JSON_OUT)
 except Exception:
     logger.exception('Could not write web app data to %s', JSON_OUT)
 try:
-    archive.save(runTime, dates, postTreatment.beach_ecoli(C), weatherMerged, windScale)
+    archive.save(runTime, dates, postTreatment.beach_ecoli(C), weatherMerged, windRatio)
     logger.info('Archived run to %s', archive.PATH)
 except Exception:
     logger.exception('Could not archive this run to %s', archive.PATH)

@@ -503,6 +503,14 @@ class TestExportJson:
         assert set(out['weather']) == {'observed', 'forecast'}
         assert out['weather'][-1] == 'forecast'
 
+    def test_region_and_beach_metadata(self, tmp_path):
+        from postTreatment import read_beaches, REGION
+        _, out = self._export(tmp_path, beaches=[['north', 'North Beach', -29.8, 31.0], ['x', 'X', 0, 0]])
+        assert out['region'] == REGION
+        assert out['beaches'] == [['north', 'North Beach', -29.8, 31.0], ['point', 'point', None, None]]
+        ids = [b[0] for b in read_beaches()]
+        assert ids[0] == 'country club' and ids[-1] == 'point' and len(ids) == 6
+
     def test_no_temp_file_left_behind(self, tmp_path):
         path, _ = self._export(tmp_path)
         assert not (tmp_path / 'data' / 'wq.json.tmp').exists()
@@ -653,25 +661,25 @@ class TestFewsMerge:
         m, _ = fews.merge(_om(8), self._obs([1.0] + [nan] * 5 + [1.0, 1.0], [0.0] * 8))
         assert list(m.wind_source) == ['observed'] + ['forecast'] * 5 + ['observed'] * 2
 
-    def test_forecast_hours_and_wind_scale(self):
+    def test_forecast_hours_raw_open_meteo_and_ratio_reported_only(self):
         import fews
         n = 100
         obs = self._obs([2.0] * 80, [0.0] * 80)  # 80 observed hours at half of Open-Meteo
         m, k = fews.merge(_om(n, speed=4.0), obs)
-        assert k == pytest.approx(0.5)
-        assert (m.wind_speed[80:] == 2.0).all() and (m.source[80:] == 'forecast').all()
-        assert (m.om_wind_speed == 4.0).all()
+        assert k == pytest.approx(0.5)            # reported...
+        assert (m.wind_speed[80:] == 4.0).all()  # ...but not applied (not physically meaningful)
+        assert (m.source[80:] == 'forecast').all() and (m.om_wind_speed == 4.0).all()
 
-    def test_too_little_overlap_no_scaling(self):
+    def test_too_little_overlap_no_ratio(self):
         import fews
         m, k = fews.merge(_om(12), self._obs([2.0] * 5, [0.0] * 5))
-        assert k == 1.0 and m.wind_speed[11] == 4.0
+        assert k != k and m.wind_speed[11] == 4.0
 
     def test_fews_down_falls_back_to_open_meteo(self, monkeypatch):
         import fews
         monkeypatch.setattr(fews, 'getObserved', lambda *a: (_ for _ in ()).throw(RuntimeError('down')))
         m, k = fews.getWeather(_om(5), None, None)
-        assert (m.source == 'forecast').all() and (m.wind_speed == 4.0).all() and k == 1.0
+        assert (m.source == 'forecast').all() and (m.wind_speed == 4.0).all() and k != k
 
     def test_key_never_in_url(self, monkeypatch):
         import fews
@@ -691,8 +699,18 @@ class TestFewsMerge:
 # archive.py -- predictions kept for calibration
 # ===========================================================================
 
+class TestArchiveMigration:
+    def test_old_column_renamed(self, tmp_path):
+        import archive, sqlite3
+        path = str(tmp_path / 'old.sqlite')
+        sqlite3.connect(path).execute('create table runs(run text primary key, wind_scale real)')
+        times = pd.date_range('2026-11-30', periods=3, freq='h', tz='Africa/Johannesburg')
+        archive.save(times[0], times, {'p': np.ones(3)}, pd.DataFrame(index=range(3)), 0.5, path=path)
+        assert sqlite3.connect(path).execute('select wind_ratio from runs').fetchone() == (0.5,)
+
+
 class TestArchive:
-    def test_saves_values_weather_and_scale(self, tmp_path):
+    def test_saves_values_weather_and_ratio(self, tmp_path):
         import archive, sqlite3
         times = pd.date_range('2026-11-30', periods=72, freq='h', tz='Africa/Johannesburg')
         w = pd.DataFrame({'wind_speed': 1.0, 'direction': 90.0, 'rain': 0.0,
@@ -705,4 +723,6 @@ class TestArchive:
         assert db.execute('select count(*) from forecast').fetchone()[0] == 48 + 47
         assert db.execute('select min(ecoli) from forecast').fetchone()[0] == 24.0
         assert db.execute('select om_rain, wind_source from weather limit 1').fetchone() == (None, 'observed')
-        assert db.execute('select wind_scale from runs').fetchall() == [(0.5,), (0.5,)]
+        assert db.execute('select wind_ratio from runs').fetchall() == [(0.5,), (0.5,)]
+        archive.save(times[50], times, {'point': np.arange(72.0)}, w, float('nan'), path=path)
+        assert db.execute('select wind_ratio from runs where run=?', (times[50].isoformat(),)).fetchone() == (None,)

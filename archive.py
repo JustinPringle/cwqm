@@ -22,7 +22,8 @@ import pandas as pd
 PATH = os.environ.get('WOZA_ARCHIVE', 'archive/wozolwandle.sqlite')
 
 SCHEMA = '''
-create table if not exists runs(run text primary key, wind_scale real);
+-- wind_ratio: mean uShaka / mean Open-Meteo wind speed (diagnostic only, not applied)
+create table if not exists runs(run text primary key, wind_ratio real);
 create table if not exists forecast(run text, time text, beach text, ecoli real,
     primary key(run, time, beach));
 create table if not exists weather(run text, time text,
@@ -34,7 +35,7 @@ WEATHER = ['wind_speed', 'direction', 'rain', 'wind_source', 'rain_source',
            'om_wind_speed', 'om_direction', 'om_rain']
 
 
-def save(run, times, ecoli, weather, wind_scale, path=PATH, hours_back=24):
+def save(run, times, ecoli, weather, wind_ratio, path=PATH, hours_back=24):
     '''Store one run.
 
     run     : tz-aware Timestamp of the run
@@ -51,7 +52,11 @@ def save(run, times, ecoli, weather, wind_scale, path=PATH, hours_back=24):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with sqlite3.connect(path) as db:
         db.executescript(SCHEMA)
-        db.execute('insert or replace into runs values (?, ?)', (r, float(wind_scale)))
+        # Archives from before 30 Nov 2026 12:00 called this column wind_scale, and in those runs
+        # the ratio WAS applied to Open-Meteo wind (scaling was dropped as not physically meaningful).
+        if 'wind_scale' in [c[1] for c in db.execute('pragma table_info(runs)')]:
+            db.execute('alter table runs rename column wind_scale to wind_ratio')
+        db.execute('insert or replace into runs values (?, ?)', (r, None if wind_ratio != wind_ratio else float(wind_ratio)))
         db.executemany('insert or replace into forecast values (?, ?, ?, ?)',
                        [(r, ti, b, float(v)) for b, s in ecoli.items()
                         for ti, v in zip(t, np.asarray(s, float)[keep])])

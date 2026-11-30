@@ -222,8 +222,19 @@ def beach_ecoli(X, ini_file='model_ini.ini'):
 _LETTER = {'Good': 'g', 'Accept': 'a', 'Bad': 'p'}
 
 
+# The region this model covers, and how its beaches appear in the app.
+REGION = {'id': 'durban', 'name': 'Durban'}
+BEACHES_FILE = 'beaches.csv'   # id (as in obLocs.csv), display name, lat, lon; listed north to south
+
+
+def read_beaches(path=BEACHES_FILE):
+    '''[[id, name, lat, lon], ...] in file order (the order the app lists them).'''
+    df = pd.read_csv(path, dtype={'id': str})
+    return [[r.id, r.name, float(r.lat), float(r.lon)] for r in df.itertuples()]
+
+
 def export_json(path, times, ecoli, weather_source, generated, demo=False,
-                hours_back=24):
+                hours_back=24, region=REGION, beaches=None):
     '''Write the small JSON file the web app reads.
 
     times          : tz-aware DatetimeIndex (hourly, local time)
@@ -237,10 +248,18 @@ def export_json(path, times, ecoli, weather_source, generated, demo=False,
     `generated` (plus the whole forecast), so the file stays a few kB even for
     many beaches. Written atomically so the web server never serves a
     half-written file.
+
+    One file per region (data/regions/<id>.json); the app reads the list of
+    regions from data/regions.json. `beaches` gives names and map positions;
+    a modelled beach missing from it is listed under its id without a map pin.
     '''
     times = pd.DatetimeIndex(times)
     keep = times >= generated - pd.Timedelta(hours=hours_back)
+    meta = {b[0]: b for b in (beaches or [])}
+    order = [b[0] for b in (beaches or []) if b[0] in ecoli] + [b for b in ecoli if b not in meta]
     out = {
+        'region': region,
+        'beaches': [meta.get(b, [b, b, None, None]) for b in order],
         'generated': generated.isoformat(),
         'demo': demo,
         # The DFFE (2012) limits, for the app's "learn more" text.

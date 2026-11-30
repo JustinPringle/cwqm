@@ -73,9 +73,10 @@ app; wind and rain could be tagged separately if you prefer).
   records either side are at most 3 h 15 min apart, or up to 24 h apart with the later record
   showing 0 mm since the earlier one (a missed heartbeat). Other silences are gaps.
 - **Fallback:** Open-Meteo for every other hour and the whole forecast.
-- **Wind scaling:** Open-Meteo wind speed is multiplied by the ratio mean(uShaka)/mean(Open-Meteo)
-  over the hours both have in the 60-day window (about 0.48 now), so switching source does not
-  double the wind. The ratio is logged and archived with each run.
+- **Wind source jump (KNOWN ISSUE, flagged by Justin):** uShaka reads about half of Open-Meteo's
+  wind speed (ratio ~0.48 over 60 days), so the model's wind jumps when an hour switches source.
+  Scaling Open-Meteo to match is not physically meaningful, so it is not done; the ratio is logged
+  and archived (`runs.wind_ratio`) each run so the issue can be tracked until it is resolved.
 - **Labels:** each hour has `wind_source` and `rain_source`; the app shows observed, forecast or
   partly observed. Last live run: 1,101 h observed, 300 h partly observed, 87 h forecast.
 - **Cache:** `forcing/fews_hourly.csv`. The API's date ranges start at midnight SAST (22:00 UTC the

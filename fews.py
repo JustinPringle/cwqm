@@ -36,7 +36,7 @@ RAIN_HEARTBEAT = 3.25              # h: a dry gauge reports every 3 h
 RAIN_MAX_DRY_GAP = 24              # h: longest silence accepted as dry (see hourlyRain)
 RAIN_ONSET_MM = 0.5                # mm: rain after a silence small enough to place in its own hour
 MAX_WIND_GAP = 2                   # hours of missing wind filled by interpolation
-MIN_OVERLAP = 72                   # observed hours needed to estimate the wind scale
+MIN_OVERLAP = 72                   # observed hours needed to estimate the wind ratio
 CACHE = 'forcing/fews_hourly.csv'
 
 
@@ -176,12 +176,14 @@ def merge(om, obs):
     the model to Open-Meteo and back. Longer gaps, and all hours after the last
     observation, use Open-Meteo.
 
-    Open-Meteo's wind speed is scaled to uShaka's: wind_scale = mean uShaka speed /
-    mean Open-Meteo speed over the hours both have (needs MIN_OVERLAP hours, else 1).
-    uShaka reads about half of Open-Meteo, so without this the model's wind would
-    double every time it switched source. The raw Open-Meteo values are kept in
+    KNOWN ISSUE (flagged by Justin, 30 Nov 2026): uShaka reads about half of
+    Open-Meteo's wind speed, so the model's wind jumps when it switches source.
+    Scaling Open-Meteo to match is not physically meaningful, so it is NOT done.
+    The ratio (mean uShaka / mean Open-Meteo speed over the hours both have, needs
+    MIN_OVERLAP hours, else NaN) is only reported and archived, so the problem can
+    be tracked until it is resolved properly. The raw Open-Meteo values are kept in
     om_wind_speed / om_direction / om_rain for checking and calibration.
-    Returns (weather frame, wind_scale).
+    Returns (weather frame, wind_ratio).
     '''
     out = om.copy().set_index('datetime')
     obs = obs.reindex(index=out.index, columns=['wind_speed', 'direction', 'rain'])
@@ -199,8 +201,7 @@ def merge(om, obs):
     out['om_wind_speed'], out['om_direction'], out['om_rain'] = out.wind_speed, out.direction, out.rain
     out[['wind_speed', 'direction', 'rain']] = out[['wind_speed', 'direction', 'rain']].astype(float)
     both = w & out.wind_speed.notna()
-    scale = float(spd[both].mean() / out.wind_speed[both].mean()) if both.sum() >= MIN_OVERLAP else 1.0
-    out.loc[~w, 'wind_speed'] *= scale
+    ratio = float(spd[both].mean() / out.wind_speed[both].mean()) if both.sum() >= MIN_OVERLAP else float('nan')
     out.loc[w, 'wind_speed'] = spd[w]
     out.loc[w, 'direction'] = dirn[w]
     out.loc[r, 'rain'] = obs.rain[r]
@@ -208,14 +209,14 @@ def merge(om, obs):
     out['rain_source'] = np.where(r, 'observed', 'forecast')
     out['source'] = np.where(w & r, 'observed', np.where(w | r, 'mixed', 'forecast'))
     logger.info('Weather: %d h observed, %d h mixed, %d h forecast (wind obs %d h, rain obs %d h); '
-                'Open-Meteo wind scaled by %.2f', (out.source == 'observed').sum(),
-                (out.source == 'mixed').sum(), (out.source == 'forecast').sum(), w.sum(), r.sum(), scale)
-    return out.reset_index(), scale
+                'uShaka/Open-Meteo wind ratio %.2f (not applied)', (out.source == 'observed').sum(),
+                (out.source == 'mixed').sum(), (out.source == 'forecast').sum(), w.sum(), r.sum(), ratio)
+    return out.reset_index(), ratio
 
 
 def getWeather(om, start, end):
     '''FEWS-first weather; if FEWS fails entirely, Open-Meteo alone (logged).
-    Returns (weather frame, wind_scale).'''
+    Returns (weather frame, wind_ratio).'''
     try:
         obs = getObserved(start, end)
     except Exception as exc:  # network, auth, bad data: never stop the model run
