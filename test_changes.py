@@ -368,62 +368,41 @@ class TestFormat1HRR:
 # forcingSort.py — GFS step failure fills NaN instead of crashing
 # ===========================================================================
 
-class TestGetGfsFallback:
-    """When a GFS step raises an exception, the loop should continue."""
+class TestGetGfs:
+    """get_gfs now reads Open-Meteo JSON (NOMADS/getgfs was shut down)."""
 
-    def test_failed_step_fills_nan(self):
+    def _resp(self, n):
+        return {'hourly': {
+            'time': ['2026-01-01T%02d:00' % h for h in range(n)],
+            'wind_speed_10m': [2.0] * (n - 1) + [None],
+            'wind_direction_10m': [90.0] * n,
+            'precipitation': [None] + [0.5] * (n - 1),
+        }}
+
+    def _get(self, n, length):
         from forcingSort import get_gfs
+        with patch('forcingSort.urlopen'), \
+             patch('forcingSort.js.load', return_value=self._resp(n)):
+            return get_gfs(forecast_length=length)
 
-        mock_forecast = MagicMock()
-        # First call succeeds, second raises, third succeeds
-        good = MagicMock()
-        good.variables = {
-            'ugrd10m': MagicMock(data=MagicMock(flatten=lambda: [np.float32(1.0)])),
-            'vgrd10m': MagicMock(data=MagicMock(flatten=lambda: [np.float32(0.5)])),
-            'apcpsfc': MagicMock(data=MagicMock(flatten=lambda: [np.float32(0.0)])),
-        }
-        mock_forecast.get.side_effect = [good, RuntimeError('network error'), good]
-
-        with patch('forcingSort.getgfs.Forecast', return_value=mock_forecast):
-            df = get_gfs(forecast_length=3)
-
-        assert len(df) == 3
-        # The failed step (index 1) should be NaN
-        assert np.isnan(df['wind_speed'].iloc[1])
-        assert np.isnan(df['rain'].iloc[1])
-        # The successful steps should have real values
-        assert not np.isnan(df['wind_speed'].iloc[0])
-        assert not np.isnan(df['wind_speed'].iloc[2])
-
-    def test_all_steps_succeed(self):
-        from forcingSort import get_gfs
-
-        mock_forecast = MagicMock()
-        good = MagicMock()
-        good.variables = {
-            'ugrd10m': MagicMock(data=MagicMock(flatten=lambda: [np.float32(2.0)])),
-            'vgrd10m': MagicMock(data=MagicMock(flatten=lambda: [np.float32(1.0)])),
-            'apcpsfc': MagicMock(data=MagicMock(flatten=lambda: [np.float32(0.5)])),
-        }
-        mock_forecast.get.return_value = good
-
-        with patch('forcingSort.getgfs.Forecast', return_value=mock_forecast):
-            df = get_gfs(forecast_length=4)
-
-        assert len(df) == 4
-        assert df['wind_speed'].isna().sum() == 0
+    def test_trims_to_forecast_length(self):
+        assert len(self._get(30, 24)) == 24
 
     def test_output_columns(self):
+        df = self._get(4, 4)
+        assert {'datetime', 'wind_speed', 'direction', 'rain'} <= set(df.columns)
+
+    def test_nulls_become_nan_wind_and_zero_rain(self):
+        df = self._get(4, 4)
+        assert np.isnan(df['wind_speed'].iloc[-1])
+        assert df['rain'].iloc[0] == 0.0
+
+    def test_client_error_raises_runtime_error(self):
         from forcingSort import get_gfs
-
-        mock_forecast = MagicMock()
-        mock_forecast.get.side_effect = RuntimeError('all fail')
-
-        with patch('forcingSort.getgfs.Forecast', return_value=mock_forecast):
-            df = get_gfs(forecast_length=2)
-
-        expected = {'datetime', 'wind_speed', 'direction', 'rain'}
-        assert expected.issubset(set(df.columns))
+        err = HTTPError('u', 400, 'Bad Request', {}, None)
+        with patch('forcingSort.urlopen', side_effect=err):
+            with pytest.raises(RuntimeError, match='400'):
+                get_gfs()
 
 
 # ===========================================================================
@@ -465,3 +444,71 @@ class TestWQClassification:
 
     def test_well_above_threshold_is_bad(self):
         assert self.fn(10_000) == 'Bad'
+
+
+# ===========================================================================
+# openmeteo.py -- every hour is tagged with its weather source
+# ===========================================================================
+
+class TestOpenMeteoSource:
+    def test_parse_tags_rows_as_forecast(self):
+        from openmeteo import _parse
+        df = _parse({'hourly': {'time': ['2026-01-01T00:00', '2026-01-01T01:00'],
+                                'wind_speed_10m': [1.0, None],
+                                'wind_direction_10m': [10.0, 20.0],
+                                'precipitation': [None, 1.0]}})
+        assert list(df['source']) == ['forecast', 'forecast']
+        assert df['rain'].iloc[0] == 0.0 and df['wind_speed'].iloc[1] == 1.0
+
+
+# ===========================================================================
+# postTreatment.export_json -- the data file the web app reads
+# ===========================================================================
+
+class TestExportJson:
+    def _export(self, tmp_path, **kw):
+        from postTreatment import export_json
+        times = pd.date_range('2026-11-30 00:00', periods=48, freq='h',
+                              tz='Africa/Johannesburg')
+        ecoli = {'point': np.linspace(-5, 900, 48), 'north': np.zeros(48)}
+        src = ['observed'] * 30 + ['forecast'] * 18
+        path = str(tmp_path / 'data' / 'wq.json')
+        out = export_json(path, times, ecoli, src, generated=times[30], **kw)
+        return path, out
+
+    def test_file_matches_return_value(self, tmp_path):
+        path, out = self._export(tmp_path)
+        assert json.load(open(path)) == out
+
+    def test_trims_old_hours_but_keeps_forecast(self, tmp_path):
+        _, out = self._export(tmp_path, hours_back=6)
+        assert len(out['times']) == 18 + 6
+        assert out['times'][0] == '2026-12-01T00:00:00+02:00'
+        assert len(out['ecoli']['point']) == len(out['times']) == len(out['weather'])
+
+    def test_limits_come_from_the_single_definition(self, tmp_path):
+        import postTreatment
+        _, out = self._export(tmp_path)
+        assert out['limits'] == {'good': postTreatment._WQ_GOOD_THRESHOLD,
+                                 'acceptable': postTreatment._WQ_ACCEPT_THRESHOLD}
+
+    def test_values_are_non_negative_integers(self, tmp_path):
+        _, out = self._export(tmp_path)
+        assert all(isinstance(v, int) and v >= 0 for v in out['ecoli']['point'])
+
+    def test_weather_source_and_demo_flag(self, tmp_path):
+        _, out = self._export(tmp_path, demo=True)
+        assert out['demo'] is True
+        assert set(out['weather']) == {'observed', 'forecast'}
+        assert out['weather'][-1] == 'forecast'
+
+    def test_no_temp_file_left_behind(self, tmp_path):
+        path, _ = self._export(tmp_path)
+        assert not (tmp_path / 'data' / 'wq.json.tmp').exists()
+
+
+class TestNoHardcodedCredentials:
+    def test_postTreatment_has_no_password_literal(self):
+        import postTreatment
+        src = inspect.getsource(postTreatment)
+        assert 'justiixl' not in src and 'database_password' not in src

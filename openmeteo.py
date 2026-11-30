@@ -21,6 +21,7 @@ All functions return the same columns, matching the old obscape contract:
     wind_speed  m/s    (Open-Meteo defaults to km/h -- forced to ms below)
     direction   deg, meteorological "from" bearing (matches model convention)
     rain        mm, preceding-hour sum
+    source      'forecast' (Open-Meteo is always model output, not observed)
 """
 import logging
 import json as js
@@ -83,7 +84,10 @@ def _parse(data):
     df['direction'] = df['direction'].ffill().bfill()
     # wind_direction_10m is already the meteorological "from" bearing, so NO
     # 270-atan2 conversion is needed (unlike the old GFS path).
-    return df[['datetime', 'wind_speed', 'direction', 'rain']]
+    # Everything from Open-Meteo is model output, never a measurement --
+    # including the "historical forecast" used for the recent past.
+    df['source'] = 'forecast'
+    return df[['datetime', 'wind_speed', 'direction', 'rain', 'source']]
 
 
 def getData(nowDate: dt.datetime, fromDate: dt.datetime,
