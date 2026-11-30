@@ -219,32 +219,37 @@ def beach_ecoli(X, ini_file='model_ini.ini'):
             for n, x, y in zip(names, ox, oy)}
 
 
+_LETTER = {'Good': 'g', 'Accept': 'a', 'Bad': 'p'}
+
+
 def export_json(path, times, ecoli, weather_source, generated, demo=False,
                 hours_back=24):
     '''Write the small JSON file the web app reads.
 
     times          : tz-aware DatetimeIndex (hourly, local time)
     ecoli          : {beach: array of E. coli (CFU/100 mL), aligned with times}
-    weather_source : per hour 'observed' or 'forecast'
+    weather_source : per hour 'observed', 'mixed' or 'forecast'
     generated      : tz-aware Timestamp of the model run
-    Keeps only `hours_back` hours before `generated` (plus the whole forecast)
-    so the file stays a few kB. Written atomically so the web server never
-    serves a half-written file.
+    The app shows ratings only, so each beach is a string with one letter per
+    hour: g = Good, a = Acceptable, p = Poor (from _replaceitem, so the limits
+    live only above). The E. coli values themselves go to the archive
+    (archive.py) for calibration. Keeps only `hours_back` hours before
+    `generated` (plus the whole forecast), so the file stays a few kB even for
+    many beaches. Written atomically so the web server never serves a
+    half-written file.
     '''
     times = pd.DatetimeIndex(times)
     keep = times >= generated - pd.Timedelta(hours=hours_back)
     out = {
         'generated': generated.isoformat(),
         'demo': demo,
-        # The single source of the DFFE (2012) limits, passed to the app.
+        # The DFFE (2012) limits, for the app's "learn more" text.
         'limits': {'good': _WQ_GOOD_THRESHOLD,
                    'acceptable': _WQ_ACCEPT_THRESHOLD},
         'times': [t.isoformat() for t in times[keep]],
         'weather': list(np.asarray(weather_source)[keep]),
-        # Round DOWN so the whole number shown gets the same rating as the
-        # unrounded value (e.g. 249.6 stays Good, as in _replaceitem).
-        'ecoli': {b: [int(max(float(v), 0)) for v in np.asarray(s)[keep]]
-                  for b, s in ecoli.items()},
+        'rating': {b: ''.join(_LETTER[_replaceitem(v)] for v in np.asarray(s, float)[keep])
+                   for b, s in ecoli.items()},
     }
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     tmp = path + '.tmp'

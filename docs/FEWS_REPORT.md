@@ -1,7 +1,8 @@
 # eThekwini FEWS weather data: what it provides (checked 30 Nov 2026)
 
 Purpose: decide how to merge FEWS observed weather with Open-Meteo before building it.
-Nothing has been built yet; the model still uses Open-Meteo only.
+**Update (30 Nov 2026): built in `fews.py`** using uShaka WX for wind and the Point gauge for rain
+(Justin's choice); see the end of this file.
 
 ## Access
 
@@ -62,3 +63,20 @@ For each hour: wind from the chosen FEWS station if it has at least N valid 5-mi
 (vector-averaged), else Open-Meteo; rain from the chosen gauge(s), else Open-Meteo; all forecast
 hours from Open-Meteo. Each hour is tagged `observed` or `forecast` (already plumbed through to the
 app; wind and rain could be tagged separately if you prefer).
+
+## What was built (30 Nov 2026)
+
+`fews.py`, called from `main.py`:
+- **Wind:** uShaka WX (457), hourly mean speed and vector-mean direction from the 5-min readings
+  (an hour needs at least 3 valid readings). Gaps of up to 2 h between observations are interpolated.
+- **Rain:** Point gauge (60), summed per hour. A silence counts as dry (0 mm, observed) when the
+  records either side are at most 3 h 15 min apart, or up to 24 h apart with the later record
+  showing 0 mm since the earlier one (a missed heartbeat). Other silences are gaps.
+- **Fallback:** Open-Meteo for every other hour and the whole forecast.
+- **Wind scaling:** Open-Meteo wind speed is multiplied by the ratio mean(uShaka)/mean(Open-Meteo)
+  over the hours both have in the 60-day window (about 0.48 now), so switching source does not
+  double the wind. The ratio is logged and archived with each run.
+- **Labels:** each hour has `wind_source` and `rain_source`; the app shows observed, forecast or
+  partly observed. Last live run: 1,101 h observed, 300 h partly observed, 87 h forecast.
+- **Cache:** `forcing/fews_hourly.csv`. The API's date ranges start at midnight SAST (22:00 UTC the
+  day before), so the cache re-asks from a day earlier.

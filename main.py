@@ -26,6 +26,8 @@ import postTreatment
 from pretreatment import read_obs_params
 import configparser
 import openmeteo
+import fews
+import archive
 
 ## 
 DRY_RUN = os.environ.get('WOZA_DRY_RUN', '0') == '1'   # 1 = skip legacy SQL/PHP push
@@ -58,8 +60,18 @@ _from = now-dt.timedelta(days=60)
 #                             on=['datetime','wind_speed','rain','direction'],
 #                             how='outer')
 
-weatherMerged = openmeteo.getWeather(now, lat=-29.87, lon=31.04,
-                                     past_days=60, forecast_days=2)
+omDf = openmeteo.getWeather(now, lat=-29.87, lon=31.04,
+                            past_days=60, forecast_days=2)
+# Observed weather from eThekwini FEWS (uShaka wind, Point rain gauge) wherever it
+# exists; Open-Meteo for gaps and the forecast. See fews.py.
+_utcNow = pd.Timestamp.now(tz='UTC')
+try:
+    weatherMerged, windScale = fews.getWeather(omDf, _utcNow - pd.Timedelta(days=60), _utcNow)
+except Exception:  # never let the FEWS merge stop the run: Open-Meteo alone, as before
+    logger.exception('FEWS merge failed; using Open-Meteo for every hour')
+    weatherMerged, windScale = omDf.assign(
+        wind_source='forecast', rain_source='forecast', om_wind_speed=omDf.wind_speed,
+        om_direction=omDf.direction, om_rain=omDf.rain), 1.0
 
 #save as a csv
 #set timezone
@@ -71,8 +83,9 @@ weatherMerged['day'] = weatherMerged['datetime'].dt.day
 weatherMerged['hour'] = weatherMerged['datetime'].dt.hour
 
 weatherMerged[['year','month','day','hour','wind_speed','direction','rain']].to_csv('forcing/weather.csv',index=False)
-# Which source supplied each hour ('observed' or 'forecast'), for checking.
-weatherMerged[['datetime','wind_speed','direction','rain','source']].to_csv('forcing/weather_source.csv',index=False)
+# Which source supplied each hour, with the raw Open-Meteo values, for checking.
+weatherMerged[['datetime','wind_speed','direction','rain','source','wind_source','rain_source',
+               'om_wind_speed','om_direction','om_rain']].to_csv('forcing/weather_source.csv',index=False)
 
 #get umgeni flows
 umgeniDf = utils.umgeniFlows(weatherMerged)
@@ -146,14 +159,19 @@ cDfnew=cDfnew.set_index(dates)
 cDfNewMelt = cDfnew.melt(value_name='ecoli',ignore_index=False)
 cDfNewMelt.to_csv('start_files/C.csv',float_format='%.3f')
 
-##### Data file for the web app (never let it block the legacy SQL push below)
+##### Data file for the web app, and the calibration archive
+##### (never let either block the legacy SQL push below)
+runTime = pd.Timestamp.now(tz='Africa/Johannesburg')
 try:
-    postTreatment.export_json(JSON_OUT, dates, postTreatment.beach_ecoli(C),
-                              weatherMerged['source'],
-                              generated=pd.Timestamp.now(tz='Africa/Johannesburg'))
+    postTreatment.export_json(JSON_OUT, dates, postTreatment.beach_ecoli(C), weatherMerged['source'], generated=runTime)
     logger.info('Wrote web app data to %s', JSON_OUT)
 except Exception:
     logger.exception('Could not write web app data to %s', JSON_OUT)
+try:
+    archive.save(runTime, dates, postTreatment.beach_ecoli(C), weatherMerged, windScale)
+    logger.info('Archived run to %s', archive.PATH)
+except Exception:
+    logger.exception('Could not archive this run to %s', archive.PATH)
 
 ### POST to SQL
 if not DRY_RUN:

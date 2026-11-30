@@ -484,7 +484,7 @@ class TestExportJson:
         _, out = self._export(tmp_path, hours_back=6)
         assert len(out['times']) == 18 + 6
         assert out['times'][0] == '2026-12-01T00:00:00+02:00'
-        assert len(out['ecoli']['point']) == len(out['times']) == len(out['weather'])
+        assert len(out['rating']['point']) == len(out['times']) == len(out['weather'])
 
     def test_limits_come_from_the_single_definition(self, tmp_path):
         import postTreatment
@@ -492,9 +492,10 @@ class TestExportJson:
         assert out['limits'] == {'good': postTreatment._WQ_GOOD_THRESHOLD,
                                  'acceptable': postTreatment._WQ_ACCEPT_THRESHOLD}
 
-    def test_values_are_non_negative_integers(self, tmp_path):
+    def test_ratings_only_no_numbers(self, tmp_path):
         _, out = self._export(tmp_path)
-        assert all(isinstance(v, int) and v >= 0 for v in out['ecoli']['point'])
+        assert 'ecoli' not in out
+        assert set(out['rating']['point']) == {'g', 'a', 'p'} and out['rating']['north'] == 'g' * len(out['times'])
 
     def test_weather_source_and_demo_flag(self, tmp_path):
         _, out = self._export(tmp_path, demo=True)
@@ -514,11 +515,194 @@ class TestNoHardcodedCredentials:
         assert 'justiixl' not in src and 'database_password' not in src
 
 
-class TestExportRoundingKeepsRating:
-    def test_249_6_stays_good(self, tmp_path):
-        from postTreatment import export_json, _replaceitem
-        times = pd.date_range('2026-11-30', periods=3, freq='h', tz='Africa/Johannesburg')
-        out = export_json(str(tmp_path / 'w.json'), times, {'p': [249.6, 499.9, 500.2]},
-                          ['forecast'] * 3, generated=times[0])
-        assert out['ecoli']['p'] == [249, 499, 500]
-        assert [_replaceitem(v) for v in out['ecoli']['p']] == ['Good', 'Accept', 'Bad']
+class TestExportRatingsMatchDFFE:
+    def test_boundaries(self, tmp_path):
+        from postTreatment import export_json
+        times = pd.date_range('2026-11-30', periods=5, freq='h', tz='Africa/Johannesburg')
+        out = export_json(str(tmp_path / 'w.json'), times, {'p': [-3, 249.9, 250, 499.9, 500]},
+                          ['forecast'] * 5, generated=times[0])
+        assert out['rating']['p'] == 'ggaap'
+
+
+# ===========================================================================
+# fews.py -- FEWS observed weather merged with Open-Meteo
+# ===========================================================================
+
+def _recs(start, minutes, **cols):
+    t = pd.date_range(start, periods=len(next(iter(cols.values()))), freq='%dmin' % minutes)
+    return [dict(tstr=x.strftime('%Y-%m-%d %H:%M:%S'), **{k: v[i] for k, v in cols.items()})
+            for i, x in enumerate(t)]
+
+
+def _om(n=12, speed=4.0, rain=0.5):
+    return pd.DataFrame({'datetime': pd.date_range('2026-11-01', periods=n, freq='h', tz='UTC'),
+                         'wind_speed': speed, 'direction': 90.0, 'rain': rain})
+
+
+class TestFewsWind:
+    def test_hourly_mean_speed_and_vector_mean_direction(self):
+        import fews
+        # 12 five-minute readings after 00:00: half from 350 deg, half from 10 deg -> ~0 deg, not 180
+        recs = _recs('2026-11-01 00:05', 5, windSpeed=[2.0] * 12, windDirection=[350.0, 10.0] * 6)
+        h = fews.hourlyWind(recs)
+        assert list(h.index) == [pd.Timestamp('2026-11-01 01:00', tz='UTC')]  # hour ending 01:00
+        assert h.wind_speed.iloc[0] == pytest.approx(2.0)
+        assert min(h.direction.iloc[0], 360 - h.direction.iloc[0]) < 1e-6
+
+    def test_missing_values_and_sparse_hours_dropped(self):
+        import fews
+        recs = _recs('2026-11-01 00:05', 5, windSpeed=[1.0, -9990, -9990] + [-9990] * 9,
+                     windDirection=[90.0] * 12)
+        assert fews.hourlyWind(recs).empty  # only one valid reading
+
+
+class TestFewsRain:
+    def test_dry_heartbeat_counts_as_observed_zero(self):
+        import fews
+        recs = _recs('2026-11-01 00:00', 180, precipitation=[0, 0, 0])  # 00:00, 03:00, 06:00
+        r = fews.hourlyRain(recs)
+        assert len(r) == 6 and r.sum() == 0
+
+    def test_rain_summed_into_hour(self):
+        import fews
+        recs = _recs('2026-11-01 00:00', 5, precipitation=[0] + [0.2] * 12)  # 00:05..01:00
+        r = fews.hourlyRain(recs)
+        assert r[pd.Timestamp('2026-11-01 01:00', tz='UTC')] == pytest.approx(2.4)
+
+    def test_long_silence_ending_in_rain_is_a_gap(self):
+        import fews
+        recs = _recs('2026-11-01 00:00', 600, precipitation=[0, 5.0])  # 10 h apart, rain at end
+        assert fews.hourlyRain(recs).empty
+
+    def test_missed_heartbeat_then_zero_is_dry(self):
+        import fews
+        recs = _recs('2026-11-01 00:00', 360, precipitation=[0, 0])  # 6 h, 0 mm since -> dry
+        assert len(fews.hourlyRain(recs)) == 6
+
+
+class TestFewsRainEdges:
+    def _recs(self, pairs):
+        return [{'tstr': t, 'precipitation': v} for t, v in pairs]
+
+    def test_lump_after_long_silence_is_a_gap_not_double_counted(self):
+        import fews
+        r = fews.hourlyRain(self._recs([('2026-11-01 03:00:00', 0), ('2026-11-01 08:10:00', 4.0),
+                                        ('2026-11-01 11:00:00', 0)]))
+        h = lambda x: pd.Timestamp('2026-11-01 %02d:00' % x, tz='UTC')
+        assert all(h(x) not in r.index for x in range(4, 10))   # 03:00-08:10 can't be placed
+        assert r[h(10)] == 0 and r[h(11)] == 0
+
+    def test_rain_onset_after_dry_silence_is_kept(self):
+        import fews
+        pairs = [('2026-11-01 03:00:00', 0)] + [
+            ((pd.Timestamp('2026-11-01 08:05') + pd.Timedelta(minutes=5 * i)).strftime('%Y-%m-%d %H:%M:%S'), 0.2)
+            for i in range(12)]
+        r = fews.hourlyRain(self._recs(pairs))
+        assert r[pd.Timestamp('2026-11-01 09:00', tz='UTC')] == pytest.approx(2.4)
+        assert r[pd.Timestamp('2026-11-01 05:00', tz='UTC')] == 0
+
+
+class TestFewsCache:
+    def _fake(self, monkeypatch, fail=False):
+        import fews
+        def get(kind, sid, a, b):
+            if fail:
+                raise RuntimeError('down')
+            t = pd.date_range(a.floor('D'), b.floor('D'), freq='5min', tz='UTC')
+            if kind == 'stations':
+                return [{'tstr': x.strftime('%Y-%m-%d %H:%M:%S'), 'windSpeed': 1.0, 'windDirection': 90.0} for x in t]
+            return [{'tstr': x.strftime('%Y-%m-%d %H:%M:%S'), 'precipitation': 0} for x in t[::36]]
+        monkeypatch.setattr(fews, '_get', get)
+
+    def test_cached_used_when_fews_down(self, tmp_path, monkeypatch):
+        import fews
+        c, end = str(tmp_path / 'c.csv'), pd.Timestamp('2026-11-05 12:00', tz='UTC')
+        self._fake(monkeypatch)
+        first = fews.getObserved(end - pd.Timedelta(days=3), end, cache=c)
+        assert first.index.max() <= end
+        self._fake(monkeypatch, fail=True)
+        again = fews.getObserved(end - pd.Timedelta(days=3), end, cache=c)
+        assert again.wind_speed.notna().sum() == first.wind_speed.notna().sum() > 0
+
+    def test_damaged_cache_ignored(self, tmp_path, monkeypatch):
+        import fews
+        c = tmp_path / 'c.csv'
+        c.write_text('garbage,\n"unterminated')
+        self._fake(monkeypatch)
+        end = pd.Timestamp('2026-11-05 12:00', tz='UTC')
+        assert fews.getObserved(end - pd.Timedelta(days=2), end, cache=str(c)).wind_speed.notna().any()
+
+
+class TestFewsMerge:
+    def _obs(self, speed, rain):
+        idx = pd.date_range('2026-11-01', periods=len(speed), freq='h', tz='UTC')
+        return pd.DataFrame({'wind_speed': speed, 'direction': [180.0] * len(speed), 'rain': rain}, index=idx)
+
+    def test_observed_used_and_tagged(self):
+        import fews
+        nan = float('nan')
+        m, _ = fews.merge(_om(4), self._obs([1.0, 1.0, nan, 1.0], [0.0, nan, 0.0, 0.0]))
+        assert list(m.wind_source[:4]) == ['observed'] * 4          # 1-h gap interpolated
+        assert list(m.rain_source[:4]) == ['observed', 'forecast', 'observed', 'observed']
+        assert list(m.source[:4]) == ['observed', 'mixed', 'observed', 'observed']
+        assert m.rain[1] == 0.5 and m.om_wind_speed[0] == 4.0
+
+    def test_long_wind_gap_uses_open_meteo(self):
+        import fews
+        nan = float('nan')
+        m, _ = fews.merge(_om(8), self._obs([1.0] + [nan] * 5 + [1.0, 1.0], [0.0] * 8))
+        assert list(m.wind_source) == ['observed'] + ['forecast'] * 5 + ['observed'] * 2
+
+    def test_forecast_hours_and_wind_scale(self):
+        import fews
+        n = 100
+        obs = self._obs([2.0] * 80, [0.0] * 80)  # 80 observed hours at half of Open-Meteo
+        m, k = fews.merge(_om(n, speed=4.0), obs)
+        assert k == pytest.approx(0.5)
+        assert (m.wind_speed[80:] == 2.0).all() and (m.source[80:] == 'forecast').all()
+        assert (m.om_wind_speed == 4.0).all()
+
+    def test_too_little_overlap_no_scaling(self):
+        import fews
+        m, k = fews.merge(_om(12), self._obs([2.0] * 5, [0.0] * 5))
+        assert k == 1.0 and m.wind_speed[11] == 4.0
+
+    def test_fews_down_falls_back_to_open_meteo(self, monkeypatch):
+        import fews
+        monkeypatch.setattr(fews, 'getObserved', lambda *a: (_ for _ in ()).throw(RuntimeError('down')))
+        m, k = fews.getWeather(_om(5), None, None)
+        assert (m.source == 'forecast').all() and (m.wind_speed == 4.0).all() and k == 1.0
+
+    def test_key_never_in_url(self, monkeypatch):
+        import fews
+        seen = {}
+        class Resp:
+            def read(self): return b'[]'
+        def fake(req, timeout):
+            seen['url'], seen['auth'] = req.full_url, req.get_header('Authorization')
+            return Resp()
+        monkeypatch.setenv('ETHEKWINI_FEWS_KEY', 'SECRET')
+        monkeypatch.setattr(fews, 'urlopen', fake)
+        fews._get('rain', 60, pd.Timestamp('2026-11-01'), pd.Timestamp('2026-11-02'))
+        assert 'SECRET' not in seen['url'] and seen['auth'] == 'Bearer SECRET'
+
+
+# ===========================================================================
+# archive.py -- predictions kept for calibration
+# ===========================================================================
+
+class TestArchive:
+    def test_saves_values_weather_and_scale(self, tmp_path):
+        import archive, sqlite3
+        times = pd.date_range('2026-11-30', periods=72, freq='h', tz='Africa/Johannesburg')
+        w = pd.DataFrame({'wind_speed': 1.0, 'direction': 90.0, 'rain': 0.0,
+                          'wind_source': 'observed', 'rain_source': 'forecast',
+                          'om_wind_speed': 2.0, 'om_direction': 80.0, 'om_rain': float('nan')}, index=range(72))
+        path = str(tmp_path / 'a.sqlite')
+        archive.save(times[48], times, {'point': np.arange(72.0)}, w, 0.5, path=path)
+        archive.save(times[49], times, {'point': np.arange(72.0)}, w, 0.5, path=path)  # second run adds
+        db = sqlite3.connect(path)
+        assert db.execute('select count(*) from forecast').fetchone()[0] == 48 + 47
+        assert db.execute('select min(ecoli) from forecast').fetchone()[0] == 24.0
+        assert db.execute('select om_rain, wind_source from weather limit 1').fetchone() == (None, 'observed')
+        assert db.execute('select wind_scale from runs').fetchall() == [(0.5,), (0.5,)]

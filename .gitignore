@@ -39,3 +39,9 @@ results_forecast/
 results_historical/
 .claude/
 forcing/weather_source.csv
+
+# Calibration archive and FEWS cache (runtime data)
+archive/
+forcing/fews_hourly.csv
+fews.env
+*.env
