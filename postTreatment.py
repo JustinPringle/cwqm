@@ -7,6 +7,8 @@ Created on Thu Dec 22 07:53:40 2022
 
 here I do some post work on my results
 """
+import json
+import os
 import numpy as np
 import pandas as pd
 import configparser
@@ -84,6 +86,11 @@ def createSQL_db(obsDF,con):
     #           (id , price number)')
 
 # E. coli thresholds (CFU/100 mL) for beach water quality classification.
+# Source: DFFE (2012) South African Water Quality Guidelines for Coastal Marine
+# Waters, Vol. 2: Recreational Use, p. ii. The guideline applies them as
+# 90th/95th percentiles of a monitoring record; we apply them to the model's
+# hourly forecast. THIS IS THE ONLY PLACE THESE NUMBERS LIVE -- the web app
+# receives them inside wq.json (see export_json).
 _WQ_GOOD_THRESHOLD = 250
 _WQ_ACCEPT_THRESHOLD = 500
 
@@ -185,77 +192,87 @@ def create_sql_table_result(res_array,con,ini_file='model_ini.ini',db='WQ'):
 
 
 
-def create_con():
+def create_con(ini_file='db.ini'):
+    '''SQLAlchemy engine for the legacy results database.
+
+    Credentials come from db.ini ([database] host/user/password/dbname) --
+    never hard-code them here; this repository is public.
     '''
-    
+    db = configparser.ConfigParser()
+    if not db.read(ini_file):
+        raise FileNotFoundError('%s not found -- needed for the SQL push' % ini_file)
+    d = db['database']
+    url = sqlalchemy.engine.URL.create(
+        'mysql+mysqlconnector', username=d['user'].strip(),
+        password=d['password'].strip(), host=d['host'].strip(), port=3306,
+        database=d['dbname'].strip())
+    return sqlalchemy.create_engine(url)
 
-    Returns
-    -------
-    None.
 
+def beach_ecoli(X, ini_file='model_ini.ini'):
+    '''Model E. coli series at each beach: {beach_name: X[:, cell]}.'''
+    config = configparser.ConfigParser()
+    config.read(ini_file)
+    labels, cx, cy, _, _ = read_grid(config.get('input files', 'fileGrid'))
+    names, ox, oy = read_obs_params(config.get('input files', 'fileObsLocs'))
+    return {str(n): X[:, ut.findCellID(labels, x, y, cx, cy) - 1]
+            for n, x, y in zip(names, ox, oy)}
+
+
+_LETTER = {'Good': 'g', 'Accept': 'a', 'Bad': 'p'}
+
+
+# The region this model covers, and how its beaches appear in the app.
+REGION = {'id': 'durban', 'name': 'Durban'}
+BEACHES_FILE = 'beaches.csv'   # id (as in obLocs.csv), display name, lat, lon; listed north to south
+
+
+def read_beaches(path=BEACHES_FILE):
+    '''[[id, name, lat, lon], ...] in file order (the order the app lists them).'''
+    df = pd.read_csv(path, dtype={'id': str})
+    return [[r.id, r.name, float(r.lat), float(r.lon)] for r in df.itertuples()]
+
+
+def export_json(path, times, ecoli, weather_source, generated, demo=False,
+                hours_back=24, region=REGION, beaches=None):
+    '''Write the small JSON file the web app reads.
+
+    times          : tz-aware DatetimeIndex (hourly, local time)
+    ecoli          : {beach: array of E. coli (CFU/100 mL), aligned with times}
+    weather_source : per hour 'observed', 'mixed' or 'forecast'
+    generated      : tz-aware Timestamp of the model run
+    The app shows ratings only, so each beach is a string with one letter per
+    hour: g = Good, a = Acceptable, p = Poor (from _replaceitem, so the limits
+    live only above). The E. coli values themselves go to the archive
+    (archive.py) for calibration. Keeps only `hours_back` hours before
+    `generated` (plus the whole forecast), so the file stays a few kB even for
+    many beaches. Written atomically so the web server never serves a
+    half-written file.
+
+    One file per region (data/regions/<id>.json); the app reads the list of
+    regions from data/regions.json. `beaches` gives names and map positions;
+    a modelled beach missing from it is listed under its id without a map pin.
     '''
-               
-    database_username = 'justiixl'
-    database_password = '6bZ+e-aU(G-V'
-    database_ip       = 'justinpringle.com'
-    database_name     = 'justiixl_CWQM'
-    database_connection = sqlalchemy.create_engine('mysql+mysqlconnector://{0}:{1}@{2}:3306/{3}'.
-                                                    format(database_username, database_password, 
-                                                          database_ip, database_name))
-    
-    return database_connection
-    
-    
-    
-    #create an empty dict
-    #loop over observations and get data and append to list
-    
-    #
-# df = gatherObsFile()
-# dfR = create_sql_table_result(results['X'], 'a')
-
-
-# mydb = connection.MySQLConnection(
-#   host="https://wwww.justinpringle.com",
-#   user="justiixl",
-#   password="6bZ+e-aU(G-V",
-#   database="justiixl_CWQM"
-# )
-
-# mydb = {
-#   'host':"https://wwww.justinpringle.com",
-#   'username':"justiixl",
-#   'password':"6bZ+e-aU(G-V",
-#   'database':"justiixl_CWQM"
-# }
-
-# database_username = 'justiixl'
-# database_password = '6bZ+e-aU(G-V'
-# database_ip       = 'justinpringle.com'
-# database_name     = 'justiixl_CWQM'
-# database_connection = sqlalchemy.create_engine('mysql+mysqlconnector://{0}:{1}@{2}:3306/{3}'.
-#                                                format(database_username, database_password, 
-#                                                       database_ip, database_name))
-
-# createSQL_db(df,database_connection)
-# database_connection.close()
-# print(mydb)
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
+    times = pd.DatetimeIndex(times)
+    keep = times >= generated - pd.Timedelta(hours=hours_back)
+    meta = {b[0]: b for b in (beaches or [])}
+    order = [b[0] for b in (beaches or []) if b[0] in ecoli] + [b for b in ecoli if b not in meta]
+    out = {
+        'region': region,
+        'beaches': [meta.get(b, [b, b, None, None]) for b in order],
+        'generated': generated.isoformat(),
+        'demo': demo,
+        # The DFFE (2012) limits, for the app's "learn more" text.
+        'limits': {'good': _WQ_GOOD_THRESHOLD,
+                   'acceptable': _WQ_ACCEPT_THRESHOLD},
+        'times': [t.isoformat() for t in times[keep]],
+        'weather': list(np.asarray(weather_source)[keep]),
+        'rating': {b: ''.join(_LETTER[_replaceitem(v)] for v in np.asarray(s, float)[keep])
+                   for b, s in ecoli.items()},
+    }
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    tmp = path + '.tmp'
+    with open(tmp, 'w') as fh:
+        json.dump(out, fh, separators=(',', ':'))
+    os.replace(tmp, path)
+    return out

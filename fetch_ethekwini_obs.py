@@ -27,16 +27,16 @@ Database credentials
 Store in a  db.ini  file next to this script (never commit to git):
 
     [database]
-    host     = www.justinpringle.com
-    user     = justiixl
+    host     = YOUR_HOST
+    user     = YOUR_USER
     password = YOUR_PASSWORD
-    dbname   = justiixl_CWQM
+    dbname   = YOUR_DBNAME
 
 Or export environment variables:
-    export CWQM_DB_HOST=www.justinpringle.com
-    export CWQM_DB_USER=justiixl
+    export CWQM_DB_HOST=YOUR_HOST
+    export CWQM_DB_USER=YOUR_USER
     export CWQM_DB_PASS=YOUR_PASSWORD
-    export CWQM_DB_NAME=justiixl_CWQM
+    export CWQM_DB_NAME=YOUR_DBNAME
 
 Dependencies
 ------------
@@ -278,12 +278,12 @@ def load_db_config(ini_path: str = "db.ini") -> dict:
 
     db.ini format:
         [database]
-        host     = www.justinpringle.com
-        user     = justiixl
+        host     = YOUR_HOST
+        user     = YOUR_USER
         password = SECRET
-        dbname   = justiixl_CWQM
+        dbname   = YOUR_DBNAME
     """
-    cfg = {"host": "www.justinpringle.com", "dbname": "justiixl_CWQM"}
+    cfg = {}
 
     if os.path.exists(ini_path):
         parser = configparser.ConfigParser()
