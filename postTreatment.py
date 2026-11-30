@@ -241,7 +241,9 @@ def export_json(path, times, ecoli, weather_source, generated, demo=False,
                    'acceptable': _WQ_ACCEPT_THRESHOLD},
         'times': [t.isoformat() for t in times[keep]],
         'weather': list(np.asarray(weather_source)[keep]),
-        'ecoli': {b: [int(round(max(float(v), 0))) for v in np.asarray(s)[keep]]
+        # Round DOWN so the whole number shown gets the same rating as the
+        # unrounded value (e.g. 249.6 stays Good, as in _replaceitem).
+        'ecoli': {b: [int(max(float(v), 0)) for v in np.asarray(s)[keep]]
                   for b, s in ecoli.items()},
     }
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)

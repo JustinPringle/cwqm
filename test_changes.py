@@ -512,3 +512,13 @@ class TestNoHardcodedCredentials:
         import postTreatment
         src = inspect.getsource(postTreatment)
         assert 'justiixl' not in src and 'database_password' not in src
+
+
+class TestExportRoundingKeepsRating:
+    def test_249_6_stays_good(self, tmp_path):
+        from postTreatment import export_json, _replaceitem
+        times = pd.date_range('2026-11-30', periods=3, freq='h', tz='Africa/Johannesburg')
+        out = export_json(str(tmp_path / 'w.json'), times, {'p': [249.6, 499.9, 500.2]},
+                          ['forecast'] * 3, generated=times[0])
+        assert out['ecoli']['p'] == [249, 499, 500]
+        assert [_replaceitem(v) for v in out['ecoli']['p']] == ['Good', 'Accept', 'Bad']

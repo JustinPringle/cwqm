@@ -146,11 +146,14 @@ cDfnew=cDfnew.set_index(dates)
 cDfNewMelt = cDfnew.melt(value_name='ecoli',ignore_index=False)
 cDfNewMelt.to_csv('start_files/C.csv',float_format='%.3f')
 
-##### Data file for the web app
-postTreatment.export_json(JSON_OUT, dates, postTreatment.beach_ecoli(C),
-                          weatherMerged['source'],
-                          generated=pd.Timestamp.now(tz='Africa/Johannesburg'))
-logger.info('Wrote web app data to %s', JSON_OUT)
+##### Data file for the web app (never let it block the legacy SQL push below)
+try:
+    postTreatment.export_json(JSON_OUT, dates, postTreatment.beach_ecoli(C),
+                              weatherMerged['source'],
+                              generated=pd.Timestamp.now(tz='Africa/Johannesburg'))
+    logger.info('Wrote web app data to %s', JSON_OUT)
+except Exception:
+    logger.exception('Could not write web app data to %s', JSON_OUT)
 
 ### POST to SQL
 if not DRY_RUN:
